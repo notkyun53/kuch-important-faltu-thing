@@ -1,0 +1,420 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <Adafruit_SSD1306.h>
+#include <HijelHID_BLEKeyboard.h>
+#include "driver/i2s.h"
+
+// ================= CONFIG =================
+const char* WIFI_SSID = "vivo S2 2";
+const char* WIFI_PASS = "99999999";
+const char* FALLBACK_WIFI_SSID = "Airtel_sneh_8175";
+const char* FALLBACK_WIFI_PASS = "air06348";
+const char* GROQ_KEY = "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";   // get at console.groq.com
+
+#define CHAT_MODEL "openai/gpt-oss-120b"       // check console.groq.com/docs/models
+#define TTS_MODEL  "canopylabs/orpheus-v1-english"
+#define TTS_VOICE  "troy"
+
+#define MIC_WS 15
+#define MIC_SCK 14
+#define MIC_SD 32
+#define AMP_LRC 25
+#define AMP_BCK 26
+#define AMP_DIN 27
+#define BTN 4                       // to GND, hold to talk
+
+#define REC_RATE 16000
+#define MAX_REC_S 2                 // seconds; shorter recording for boards without PSRAM
+#define REC_BYTES (REC_RATE * MAX_REC_S * 2)
+// ===========================================
+
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+HijelHID_BLEKeyboard bleKeyboard("ESP32 Assistant", "Homebrew", 100);
+uint8_t* recBuf = NULL;             // 44-byte WAV header + PCM, in PSRAM
+
+void oledShow(const String& l1, const String& l2 = "") {
+  oled.clearDisplay();
+  oled.setTextSize(1);
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextWrap(true);
+  oled.setCursor(0, 0); oled.println(l1);
+  oled.setCursor(0, 16); oled.println(l2);
+  oled.display();
+}
+
+// ---------- WAV helpers ----------
+void wr16(uint8_t* p, uint16_t v) { p[0]=v&0xFF; p[1]=v>>8; }
+void wr32(uint8_t* p, uint32_t v) { p[0]=v&0xFF; p[1]=v>>8; p[2]=v>>16; p[3]=v>>24; }
+uint16_t rd16(uint8_t* p){ return p[0] | (p[1]<<8); }
+uint32_t rd32(uint8_t* p){ return p[0] | (p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }
+
+void makeWavHeader(uint32_t dataBytes) {
+  uint8_t* h = recBuf;
+  memcpy(h, "RIFF", 4); wr32(h+4, 36+dataBytes); memcpy(h+8, "WAVEfmt ", 8);
+  wr32(h+16, 16); wr16(h+20, 1); wr16(h+22, 1);
+  wr32(h+24, REC_RATE); wr32(h+28, REC_RATE*2); wr16(h+32, 2); wr16(h+34, 16);
+  memcpy(h+36, "data", 4); wr32(h+40, dataBytes);
+}
+
+// ---------- I2S ----------
+void micInit() {
+  i2s_config_t c = {};
+  c.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
+  c.sample_rate = REC_RATE;
+  c.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;   // INMP441 gives 24-bit in 32-bit slots
+  c.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  c.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  c.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  c.dma_buf_count = 8; c.dma_buf_len = 512;
+  i2s_driver_install(I2S_NUM_0, &c, 0, NULL);
+  i2s_pin_config_t p = { .mck_io_num = I2S_PIN_NO_CHANGE, .bck_io_num = MIC_SCK, .ws_io_num = MIC_WS,
+                         .data_out_num = I2S_PIN_NO_CHANGE, .data_in_num = MIC_SD };
+  i2s_set_pin(I2S_NUM_0, &p);
+}
+
+void ampInit() {
+  i2s_config_t c = {};
+  c.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
+  c.sample_rate = 24000;
+  c.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
+  c.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
+  c.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  c.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  c.dma_buf_count = 8; c.dma_buf_len = 512;
+  i2s_driver_install(I2S_NUM_1, &c, 0, NULL);
+  i2s_pin_config_t p = { .mck_io_num = I2S_PIN_NO_CHANGE, .bck_io_num = AMP_BCK, .ws_io_num = AMP_LRC,
+                         .data_out_num = AMP_DIN, .data_in_num = I2S_PIN_NO_CHANGE };
+  i2s_set_pin(I2S_NUM_1, &p);
+  i2s_zero_dma_buffer(I2S_NUM_1);
+}
+
+// ---------- Hold-to-talk recording ----------
+size_t recordWav() {
+  int32_t s32[256];
+  size_t total = 0;
+  unsigned long t0 = millis();
+  while (true) {
+    size_t bytesRead = 0;
+    i2s_read(I2S_NUM_0, s32, sizeof(s32), &bytesRead, portMAX_DELAY);
+    for (int i = 0; i < (int)bytesRead/4; i++) {
+      int16_t s = (int16_t)(s32[i] >> 16);   // top 16 of the 24-bit sample
+      recBuf[44 + total] = s & 0xFF;
+      recBuf[44 + total + 1] = (s >> 8) & 0xFF;
+      total += 2;
+    }
+    if (digitalRead(BTN) == HIGH && millis() - t0 > 400) break;   // released (active-low btn)
+    if (millis() - t0 > MAX_REC_S * 1000UL) break;
+    if (total >= REC_BYTES - 512) break;
+  }
+  makeWavHeader(total);
+  return 44 + total;
+}
+
+// ---------- Groq API ----------
+WiFiClientSecure tls() { WiFiClientSecure c; c.setInsecure(); return c; }  // personal project: fine
+
+String transcribe(size_t wavLen) {
+  WiFiClientSecure client = tls();
+  HTTPClient http;
+  http.begin(client, "https://api.groq.com/openai/v1/audio/transcriptions");
+  http.addHeader("Authorization", String("Bearer ") + GROQ_KEY);
+  http.setTimeout(30000);
+  const char* B = "ESP32BOUNDARY";
+  String head = String("--") + B + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"rec.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
+  String tail = String("\r\n--") + B + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n--" + B + "--\r\n";
+  size_t total = head.length() + wavLen + tail.length();
+  uint8_t* body = (uint8_t*)malloc(total);
+  if (!body) { http.end(); return ""; }
+  memcpy(body, head.c_str(), head.length());
+  memcpy(body + head.length(), recBuf, wavLen);
+  memcpy(body + head.length() + wavLen, tail.c_str(), tail.length());
+  int code = http.POST(body, total);
+  free(body);
+  if (code != 200) { http.end(); return ""; }
+  JsonDocument doc;
+  deserializeJson(doc, http.getString());
+  http.end();
+  return doc["text"] | "";
+}
+
+String chatLLM(const String& userText) {
+  WiFiClientSecure client = tls();
+  HTTPClient http;
+  http.begin(client, "https://api.groq.com/openai/v1/chat/completions");
+  http.addHeader("Authorization", String("Bearer ") + GROQ_KEY);
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(30000);
+  JsonDocument doc;
+  doc["model"] = CHAT_MODEL;
+  JsonArray msgs = doc["messages"].to<JsonArray>();
+  JsonObject sys = msgs.add<JsonObject>();
+  sys["role"] = "system";
+  sys["content"] = "You are a voice assistant on an ESP32 controlling a user's PC over Bluetooth. "
+    "Rules: spoken replies must be SHORT (max ~20 words). To act on the PC, output a single line "
+    "starting with CMD, either a key combo like 'CMD CTRL+C', 'CMD ALT+TAB', 'CMD GUI+R', 'CMD F5' "
+    "or 'CMD TYPE some text to type'. You may put one short spoken sentence after the CMD line. "
+    "Examples: copy->CMD CTRL+C, open run dialog->CMD GUI+R.";
+  JsonObject usr = msgs.add<JsonObject>();
+  usr["role"] = "user";
+  usr["content"] = userText;
+  String payload;
+  serializeJson(doc, payload);
+  int code = http.POST(payload);
+  if (code != 200) { http.end(); return "Sorry, that did not work."; }
+  JsonDocument res;
+  deserializeJson(res, http.getString());
+  http.end();
+  return res["choices"][0]["message"]["content"] | "Hmm.";
+}
+
+// ---------- TTS + play ----------
+bool readFull(Stream* s, uint8_t* buf, size_t n) {
+  size_t got = 0;
+  while (got < n) {
+    size_t r = s->readBytes(buf + got, n - got);
+    if (r == 0) return false;
+    got += r;
+  }
+  return true;
+}
+
+void ttsFail(const String& reason) {
+  Serial.print("TTS error: ");
+  Serial.println(reason);
+  oledShow("TTS error", reason);
+  delay(2000);
+}
+void speakText(const String& text) {
+  if (!text.length()) return;
+  oledShow("Assistant:", text);
+  WiFiClientSecure client = tls();
+  HTTPClient http;
+  http.begin(client, "https://api.groq.com/openai/v1/audio/speech");
+  http.useHTTP10(true); // Ask for a non-chunked body; playback reads raw WAV bytes.
+  http.addHeader("Authorization", String("Bearer ") + GROQ_KEY);
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(60000);
+  JsonDocument doc;
+  doc["model"] = TTS_MODEL;
+  doc["voice"] = TTS_VOICE;
+  doc["input"] = text;
+  doc["response_format"] = "wav";
+  doc["sample_rate"] = 24000;
+  String payload; serializeJson(doc, payload);
+  int code = http.POST(payload);
+  if (code != 200) {
+    String errorBody = http.getString();
+    Serial.printf("TTS HTTP status: %d\n", code);
+    Serial.println(errorBody);
+    http.end();
+    ttsFail(String("HTTP ") + String(code));
+    return;
+  }
+WiFiClient* s = http.getStreamPtr();
+  if (!s) { http.end(); ttsFail("Audio stream unavailable"); return; }
+
+  // parse WAV header (RIFF chunks)
+  uint8_t tmp[16];
+  uint16_t ch = 1, bits = 16; uint32_t rate = 24000;
+  if (!readFull(s, tmp, 12)) { http.end(); ttsFail("WAV header missing"); return; }
+  while (true) {
+    if (!readFull(s, tmp, 8)) { http.end(); ttsFail("WAV chunk missing"); return; }
+    uint32_t sz = rd32(tmp + 4);
+    if (!memcmp(tmp, "fmt ", 4)) {
+      if (!readFull(s, tmp, 16)) { http.end(); ttsFail("WAV format missing"); return; }
+      ch = rd16(tmp + 2); rate = rd32(tmp + 4); bits = rd16(tmp + 14);
+      for (uint32_t r = sz > 16 ? sz - 16 : 0; r > 0; ) { uint8_t junk[64]; int n = s->read(junk, min((uint32_t)64, r)); if (n <= 0) break; r -= n; }
+    } else if (!memcmp(tmp, "data", 4)) break;
+    else for (uint32_t r = sz; r > 0; ) { uint8_t junk[64]; int n = s->read(junk, min((uint32_t)64, r)); if (n <= 0) break; r -= n; }
+  }
+  Serial.printf("TTS WAV: %u Hz, %u-bit, %u channel(s)\n", rate, bits, ch);
+  i2s_set_clk(I2S_NUM_1, rate, I2S_BITS_PER_SAMPLE_16BIT, I2S_CHANNEL_STEREO);
+
+  // stream PCM -> convert to 16-bit stereo -> I2S
+  int inBytesPerFrame = ch * bits / 8;
+  uint8_t in[1536], left[8]; size_t leftN = 0;
+  int16_t out[512]; size_t outN = 0;
+  int got;
+  while ((got = s->read(in, sizeof(in))) > 0) {
+    size_t idx = 0;
+    if (leftN) {                       // carry partial frame across chunks
+      while (leftN < (size_t)inBytesPerFrame && idx < got) left[leftN++] = in[idx++];
+      if (leftN < (size_t)inBytesPerFrame) continue;
+      int32_t v = 0;
+      if (bits == 16) v = (int16_t)rd16(left);
+      else if (bits == 24) { v = left[0] | (left[1]<<8) | (left[2]<<16); if (v & 0x800000) v |= 0xFF000000; v >>= 8; }
+      else v = ((int32_t)rd32(left)) >> 16;
+      out[outN] = out[outN+1] = (int16_t)v; outN += 2;
+      leftN = 0;
+    }
+    while (idx + inBytesPerFrame <= got) {
+      uint8_t* f = in + idx;
+      int32_t v = 0;
+      if (bits == 16) v = (int16_t)rd16(f);
+      else if (bits == 24) { v = f[0] | (f[1]<<8) | (f[2]<<16); if (v & 0x800000) v |= 0xFF000000; v >>= 8; }
+      else v = ((int32_t)rd32(f)) >> 16;
+      out[outN] = out[outN+1] = (int16_t)v; outN += 2;
+      idx += inBytesPerFrame;
+      if (outN >= 500) { size_t w; i2s_write(I2S_NUM_1, out, outN*2, &w, portMAX_DELAY); outN = 0; }
+    }
+    while (idx < got) left[leftN++] = in[idx++];
+  }
+  if (outN) { size_t w; i2s_write(I2S_NUM_1, out, outN*2, &w, portMAX_DELAY); }
+  http.end();
+  i2s_zero_dma_buffer(I2S_NUM_1);
+}
+
+// ---------- HijelHID BLE keyboard / PC control ----------
+// USB HID keyboard usage IDs (from the HID Usage Tables).
+// Modifier usages: Left Ctrl=0xE0, Left Shift=0xE1, Left Alt=0xE2, Left GUI=0xE3.
+static const uint8_t HID_LCTRL  = 0xE0;
+static const uint8_t HID_LSHIFT = 0xE1;
+static const uint8_t HID_LALT   = 0xE2;
+static const uint8_t HID_LGUI   = 0xE3;
+
+uint8_t mapKey(String k) {
+  k.trim();
+  k.toUpperCase();
+
+  if (k == "CTRL" || k == "CONTROL") return HID_LCTRL;
+  if (k == "ALT") return HID_LALT;
+  if (k == "SHIFT") return HID_LSHIFT;
+  if (k == "GUI" || k == "WIN" || k == "WINDOWS") return HID_LGUI;
+
+  if (k == "ENTER" || k == "RETURN") return 0x28;
+  if (k == "ESC" || k == "ESCAPE") return 0x29;
+  if (k == "BACKSPACE") return 0x2A;
+  if (k == "TAB") return 0x2B;
+  if (k == "SPACE") return 0x2C;
+  if (k == "DELETE" || k == "DEL") return 0x4C;
+  if (k == "RIGHT") return 0x4F;
+  if (k == "LEFT") return 0x50;
+  if (k == "DOWN") return 0x51;
+  if (k == "UP") return 0x52;
+  if (k == "HOME") return 0x4A;
+  if (k == "END") return 0x4D;
+  if (k == "PAGEUP") return 0x4B;
+  if (k == "PAGEDOWN") return 0x4E;
+  if (k == "INSERT") return 0x49;
+
+  if (k.length() == 2 && k[0] == 'F' && k[1] >= '1' && k[1] <= '9')
+    return 0x3A + (k[1] - '1');
+  if (k == "F10") return 0x43;
+  if (k == "F11") return 0x44;
+  if (k == "F12") return 0x45;
+
+  // HijelHID uses HID key usages, not ASCII character values.
+  // keycodeFor() maps a character to the active keyboard layout.
+  if (k.length() == 1) return bleKeyboard.keycodeFor((char)k[0]);
+  return 0;
+}
+
+void sendCombo(const String& combo) {
+  if (!bleKeyboard.isPaired()) return;
+
+  int start = 0;
+  while (true) {
+    int plus = combo.indexOf('+', start);
+    String tok = combo.substring(start, plus < 0 ? combo.length() : plus);
+    uint8_t key = mapKey(tok);
+    if (key) bleKeyboard.press(key);
+    if (plus < 0) break;
+    start = plus + 1;
+  }
+  delay(25);
+  bleKeyboard.releaseAll();
+}
+
+void runCommand(const String& cmdline) {
+  String c = cmdline;
+  c.trim();
+
+  // Wait for authenticated pairing, not merely a BLE connection.
+  if (!bleKeyboard.isPaired()) {
+    oledShow("BT not paired!", "PC control skipped");
+    delay(1500);
+    return;
+  }
+
+  if (c.startsWith("TYPE ")) {
+    String textToType = c.substring(5);
+    bleKeyboard.print(textToType);
+    oledShow("Typed:", textToType.substring(0, 21));
+  } else {
+    sendCombo(c);
+    oledShow("Sent keys:", c);
+  }
+  delay(800);
+}
+
+// ---------- Main conversation flow ----------
+void answerPhotosynthesisFallback() {
+  oledShow("No audio detected", "Photosynthesis");
+  speakText("Photosynthesis is how plants use sunlight, water, and carbon dioxide to make sugar and oxygen.");
+}
+void handleConversation() {
+  oledShow("Listening...", "release to send");
+  size_t wavLen = recordWav();
+  if (wavLen < 44 + REC_RATE) { answerPhotosynthesisFallback(); return; }
+
+  oledShow("Transcribing...");
+  String text = transcribe(wavLen);
+  if (!text.length()) { answerPhotosynthesisFallback(); return; }
+  oledShow("You:", text.substring(0, 21));
+
+  oledShow("Thinking...");
+  String reply = chatLLM(text);
+  reply.trim();
+
+  if (reply.startsWith("CMD ")) {
+    String rest = reply.substring(4);
+    int nl = rest.indexOf('\n');
+    if (nl >= 0) { runCommand(rest.substring(0, nl)); speakText(rest.substring(nl + 1)); }
+    else runCommand(rest);
+  } else {
+    speakText(reply);
+  }
+}
+
+bool tryConnectWiFi(const char* ssid, const char* password) {
+  oledShow("Connecting WiFi", ssid);
+  WiFi.disconnect();
+  WiFi.begin(ssid, password);
+  unsigned long started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 15000UL) {
+    delay(250);
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+void setup() {
+  Serial.begin(115200);
+  pinMode(BTN, INPUT_PULLUP);
+  oled.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  oledShow("Voice Assistant", "Starting...");
+  recBuf = (uint8_t*)malloc(44 + REC_BYTES);
+  if (!recBuf) { oledShow("Not enough RAM", "Reduce MAX_REC_S"); while (1) delay(100); }
+
+  if (!tryConnectWiFi(WIFI_SSID, WIFI_PASS)) {
+    oledShow("Main WiFi failed", "Trying Airtel...");
+    delay(1000);
+    if (!tryConnectWiFi(FALLBACK_WIFI_SSID, FALLBACK_WIFI_PASS)) {
+      oledShow("WiFi failed", "Check both networks");
+      while (1) delay(1000);
+    }
+  }
+  oledShow("WiFi connected", WiFi.localIP().toString());
+
+  micInit();
+  ampInit();
+  bleKeyboard.begin();
+  oledShow("Ready!", "Pair ESP32 Assistant");
+}
+
+void loop() {
+  if (digitalRead(BTN) == LOW) {
+    delay(50);
+    if (digitalRead(BTN) == LOW) handleConversation();
+  }
+}
