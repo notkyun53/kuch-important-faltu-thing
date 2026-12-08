@@ -1,0 +1,90 @@
+Voice Assistant Doctor — ATL Project Proposal
+As of December 8, 2026 · Kyun
+A wake-word-driven voice assistant built on the ESP32-S3, powered by the Claude API, that also diagnoses and repairs other microcontroller boards over a dedicated USB port.
+Objectives
+• Build a working voice assistant that listens for a wake word and holds a natural spoken conversation using the Claude API
+• Demonstrate applied AI reasoning on embedded hardware, going beyond a simple chatbot demo
+• Add a genuinely useful second function: diagnosing and repairing other microcontroller boards ("patients") over USB
+• Practice end-to-end systems thinking: audio pipelines, display UI, USB host communication, and cloud API integration
+How It Works
+The device operates in two modes:
+Voice Assistant Mode
+1.  The INMP441 microphone listens continuously for a wake word
+2.  On trigger, it records the spoken request and streams it to a backend server
+3.  The backend converts speech to text (Groq Whisper), sends it to the Claude API, and converts the reply back to speech
+4.  The ESP32-S3 plays the response through the MAX98357A amplifier and shows a summary on the 1.9" LCD
+Doctor Mode
+1.  A second microcontroller ("the patient") is plugged into the ESP32-S3's dedicated USB-OTG port
+2.  The device automatically detects the connection and reads the patient's serial output
+3.  That output is sent to Claude for diagnosis; the result is spoken aloud and shown on the LCD
+4.  If a fix is available, the LCD prompts for confirmation — a physical button must be pressed before any code is written to the patient device
+Hardware and Bill of Materials
+Component
+Spec
+Qty
+Purpose
+ESP32-S3-DevKitC-1
+N8R8, 8MB flash / 8MB PSRAM, dual USB (UART + native OTG)
+1
+Main controller
+INMP441
+I2S MEMS microphone breakout
+1
+Voice input
+MAX98357A
+I2S Class-D mono amplifier breakout
+1
+Voice output
+Speaker
+3W, 4Ω or 8Ω
+1
+Audio output
+1.9" LCD
+ST7789 driver, SPI, 170×320, no touch
+1
+Status and response display
+Push button
+Momentary tactile switch
+1
+Confirms a fix before it is applied
+USB-OTG adapter
+USB-C to USB-A (or as needed)
+1
+Connects to the patient device
+Test patient board
+Any spare ESP32/ESP8266/Arduino running MicroPython
+1
+For testing Doctor Mode
+Breadboard, jumper wires, resistors
+Assorted
+—
+Prototyping
+Pin Map (ESP32-S3-DevKitC-1)
+Peripheral
+Signal
+GPIO
+INMP441 (I2S0)
+SCK / WS / SD
+4 / 5 / 6
+MAX98357A (I2S1)
+BCLK / LRC / DIN
+7 / 8 / 9
+1.9" LCD (SPI)
+MOSI / SCLK / CS / DC / RST / BLK
+11 / 12 / 13 / 14 / 15 / 16
+Push button
+Digital input
+17
+Native USB (OTG, to patient)
+Fixed USB pins
+19 / 20
+Build Plan
+1.  Bring-up: test each peripheral independently — LCD display, mic capture, amp playback, button input
+2.  Voice loop: integrate wake-word detection (ESP-SR), connect the audio pipeline to the backend (Groq STT → Claude → TTS)
+3.  USB-host link: get the native USB port working in host mode, reading serial output from a test patient board
+4.  Fix pipeline: Claude's diagnosis includes a proposed fix; the button confirms before it is written to the patient
+5.  Integration: merge all modules into one firmware and test the full flow end-to-end
+Safety Considerations
+• The patient device is only ever read from automatically; nothing is written without a deliberate button press
+• This keeps diagnosis (always-on, passive) and repair (user-approved, active) clearly separated
+• The assistant's own programming port (UART/USB) is physically separate from the patient's connection, so normal development work never risks the patient link
